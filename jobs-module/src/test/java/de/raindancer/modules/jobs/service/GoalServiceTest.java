@@ -186,6 +186,32 @@ class GoalServiceTest {
     }
 
     @Test
+    @DisplayName("a goal pays by the balances at its end, not by what the last minute's work found")
+    void paysByTheBalancesAtTheEnd() {
+        service.settings(new JobsSettings(3, 100, 30, "1", "", true, true, 100));
+        bank.balances.clear();
+        service.tick();
+        bank.balances.put(ana, Money.of(1_000));
+        bank.balances.put(bo, Money.of(3_000));
+        Goal goal = service.goals().getFirst();
+        book.add(goal.number(), ana, goal.amount());
+        service.end(goal.number());
+        assertThat(bank.balance(ana)).isEqualTo(Money.of(1_000 + 2_000));
+    }
+
+    @Test
+    @DisplayName("a reward worked out before anybody had an account is not kept on the board")
+    void boardForgetsTheEmptyServer() {
+        service.settings(new JobsSettings(3, 100, 30, "1", "", true, true, 100));
+        bank.balances.clear();
+        service.tick();
+        assertThat(service.reward()).contains(Money.of(100));
+        bank.balances.put(ana, Money.of(1_000));
+        bank.balances.put(bo, Money.of(3_000));
+        assertThat(service.reward()).contains(Money.of(2_000));
+    }
+
+    @Test
     @DisplayName("a fishing goal reached pays each their share of the reward, learns, and a new goal goes up")
     void fishingReached() {
         service.tick();

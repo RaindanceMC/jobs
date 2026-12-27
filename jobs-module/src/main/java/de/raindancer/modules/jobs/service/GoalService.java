@@ -214,7 +214,7 @@ public final class GoalService implements IJobsService, SaleStop {
                 learning.next(goal.amount(), goal.progress(), goal.startedAt(), now, goal.endsAt() - goal.startedAt(),
                         template.least(), template.most())));
         Optional<Economy> economy = Economies.current();
-        Money reward = poolNow().orElse(Money.ZERO);
+        Money reward = workOut().or(() -> pool).orElse(Money.ZERO);
         Map<UUID, Money> paid = rewards.payouts(goal.given(), goal.amount(), reward);
         int progress = goal.progress();
         paid.forEach((player, money) -> {
@@ -306,9 +306,10 @@ public final class GoalService implements IJobsService, SaleStop {
      * for everybody's balance: off the server's threads.
      */
     public Optional<Money> poolNow() {
-        if (!stale()) {
-            return pool;
-        }
+        return stale() ? workOut() : pool;
+    }
+
+    private Optional<Money> workOut() {
         long now = clock.getAsLong();
         Optional<Economy> economy = Economies.current();
         if (economy.isEmpty()) {
@@ -327,7 +328,8 @@ public final class GoalService implements IJobsService, SaleStop {
                 : economy.get().currency().parse(live.mostReward()).orElse(Money.ZERO);
         pool = Optional.of(rewards.scaled(
                 rewards.pool(rewards.median(balances), live.rewardPercent(), least, most), live.payScalePercent()));
-        poolAt = now;
+        // With no accounts yet this is only the least reward: shown, but worked out again when next asked.
+        poolAt = balances.isEmpty() ? 0 : now;
         return pool;
     }
 
