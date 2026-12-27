@@ -34,6 +34,10 @@ import java.util.function.LongSupplier;
 /**
  * Orders: a player names what they want to earn and gets work to match — harder, more and faster the more they
  * ask — which pays exactly that if done in time, and nothing if not.
+ *
+ * <p>Asking, taking, giving up and the minute's work are synchronized over their database work and run off the
+ * server's threads. {@link #progress}, {@link #current}, {@link #rerollsLeft} and {@link #bar} are for the server's
+ * threads: they look at what is held in memory and must never take this monitor.
  */
 public final class OrderService {
 
@@ -74,12 +78,9 @@ public final class OrderService {
     private final Map<UUID, java.util.List<Offer>> offered = new ConcurrentHashMap<>();
     private final Notices notices;
     private volatile OrderSettings settings;
-    /** Where a finished order is written and paid: database work, so off the server's threads when running. */
-    private volatile java.util.concurrent.Executor finishing = Runnable::run;
+    private final DatabaseWork work = new DatabaseWork();
     /** Runs a task on the player's own thread; inline until the module says how. */
     private volatile java.util.function.BiConsumer<Player, Runnable> onPlayer = (player, task) -> task.run();
-    /** Players whose finished order is handed to {@link #finishing} and not paid yet. */
-    private final Set<UUID> paying = ConcurrentHashMap.newKeySet();
 
     public OrderService(Server server, WorkCatalogue works, OrderBook book, Messages messages, LogChannel log,
                         LongSupplier clock, ZoneId zone, Random random, OrderSettings settings) {
@@ -100,7 +101,7 @@ public final class OrderService {
      * thread ({@code onPlayer}), for what touches them.
      */
     public void threads(java.util.concurrent.Executor database, java.util.function.BiConsumer<Player, Runnable> onPlayer) {
-        this.finishing = database == null ? Runnable::run : database;
+        work.on(database);
         this.onPlayer = onPlayer == null ? (player, task) -> task.run() : onPlayer;
     }
 
@@ -156,13 +157,26 @@ public final class OrderService {
 
     /** Today's ledger: counts start again on a new day, an order running over midnight is kept. */
     private OrderBook.Ledger ledger(UUID player) {
-        String today = today();
-        return book.of(player).map(held -> held.day().equals(today) ? held
-                : new OrderBook.Ledger(today, 0, 0, false, held.order())).orElse(new OrderBook.Ledger(today, 0, 0, false, null));
+        return today(book.of(player));
     }
 
+    private OrderBook.Ledger today(Optional<OrderBook.Ledger> held) {
+        String today = today();
+        return held.map(ledger -> ledger.day().equals(today) ? ledger
+                : new OrderBook.Ledger(today, 0, 0, false, ledger.order())).orElse(new OrderBook.Ledger(today, 0, 0, false, null));
+    }
+
+    /** What is at hand of a player's ledger; one not read yet is read elsewhere, and there the next time. */
+    private Optional<OrderBook.Ledger> held(UUID player) {
+        if (!book.holds(player)) {
+            work.once("read " + player, () -> book.refresh(player));
+        }
+        return book.held(player);
+    }
+
+    /** The order this player is on or was on last, as far as it is at hand. */
     public Optional<Order> current(UUID player) {
-        return book.of(player).flatMap(OrderBook.Ledger::current);
+        return held(player).flatMap(OrderBook.Ledger::current);
     }
 
     private static boolean running(Order order) {
@@ -256,7 +270,7 @@ public final class OrderService {
 
     /** Re-rolls left today. */
     public int rerollsLeft(UUID player) {
-        return Math.max(0, settings.rerollsPerDay() - ledger(player).rerolls());
+        return Math.max(0, settings.rerollsPerDay() - today(held(player)).rerolls());
     }
 
     /** Takes an offer: the clock starts now. */
@@ -308,43 +322,26 @@ public final class OrderService {
     }
 
     /** Something done that may count towards the running order. */
-    public synchronized void progress(Player player, QuestTask task, String thing, int count) {
+    public void progress(Player player, QuestTask task, String thing, int count) {
         UUID id = player.getUniqueId();
-        if (!settings.enabled()) {
+        if (count <= 0 || !settings.enabled()) {
             return;
         }
-        Optional<OrderBook.Ledger> held = book.of(id);
-        if (count <= 0 || held.isEmpty() || held.get().current().filter(OrderService::running).isEmpty()) {
+        Optional<OrderBook.Ledger> held = held(id);
+        Optional<Order> running = held.flatMap(OrderBook.Ledger::current).filter(OrderService::running);
+        if (running.isEmpty() || clock.getAsLong() >= running.get().endsAt()) {
             return;
         }
-        Order order = held.get().order();
-        if (clock.getAsLong() >= order.endsAt()) {
-            return;
-        }
-        Optional<Work> work = works.find(order.work());
-        if (work.isEmpty() || work.get().task() != task || task != QuestTask.TRAVEL && !work.get().things().covers(thing)) {
+        Order order = running.get();
+        Optional<Work> asked = works.find(order.work());
+        if (asked.isEmpty() || asked.get().task() != task || task != QuestTask.TRAVEL && !asked.get().things().covers(thing)) {
             return;
         }
         Order moved = order.plus(count);
-        if (!moved.done()) {
-            book.put(id, held.get().with(moved));
-            return;
-        }
-        if (!paying.add(id)) {
-            return;
-        }
-        OrderBook.Ledger snapshot = held.get();
-        try {
-            finishing.execute(() -> {
-                try {
-                    payOut(player, snapshot, order, moved);
-                } finally {
-                    paying.remove(id);
-                }
-            });
-        } catch (RuntimeException refused) {
-            // Shutting down: the order stays open and done, and is handed over again on the next progress.
-            paying.remove(id);
+        if (moved.done()) {
+            work.once("pay " + id, () -> payOut(player, held.get(), order, moved));
+        } else {
+            book.count(id, order, count);
         }
     }
 
@@ -356,7 +353,7 @@ public final class OrderService {
             // Lost to another server that paid it: nothing left to count. Otherwise counted on, to try again.
             book.refresh(id);
             if (book.of(id).flatMap(OrderBook.Ledger::current).filter(each -> running(each) && each.startedAt() == order.startedAt()).isPresent()) {
-                book.put(id, held.with(moved));
+                book.count(id, order, moved.progress() - order.progress());
                 messages.send(player, "jobs.order.not-saved");
             }
             return;

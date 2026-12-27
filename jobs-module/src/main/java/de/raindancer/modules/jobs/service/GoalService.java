@@ -59,6 +59,7 @@ public final class GoalService implements IJobsService, SaleStop {
     private static final int REMEMBERED = 3;
     private static final String SOURCE = "jobs.goal";
     private volatile long poolAt;
+    private final DatabaseWork work = new DatabaseWork();
     private final Notices notices;
 
     public GoalService(Server server, TemplateCatalogue templates, GoalBook book, Messages messages, LogChannel log,
@@ -76,6 +77,11 @@ public final class GoalService implements IJobsService, SaleStop {
 
     public Notices notices() {
         return notices;
+    }
+
+    /** Where a goal filled by a player is ended and paid, and the reward worked out: off the server's threads. */
+    public void finishOn(java.util.concurrent.Executor executor) {
+        work.on(executor);
     }
 
     @Override
@@ -122,6 +128,7 @@ public final class GoalService implements IJobsService, SaleStop {
         }
         fill();
         payOwed();
+        poolNow();
         book.flush();
     }
 
@@ -282,12 +289,27 @@ public final class GoalService implements IJobsService, SaleStop {
 
     // ---------------------------------------------------------------------------- the reward
 
-    /** What a reached goal pays, all told — the median balance of the players seen lately, as the owner set. */
+    /** {@link #poolNow} for screens: as last worked out, and worked out again elsewhere when that is a while ago. */
+    public Optional<Money> reward() {
+        if (stale()) {
+            work.once("reward", this::poolNow);
+        }
+        return pool;
+    }
+
+    private boolean stale() {
+        return pool.isEmpty() || clock.getAsLong() - poolAt >= POOL_FRESH_MILLIS;
+    }
+
+    /**
+     * What a reached goal pays, all told — the median balance of the players seen lately, as the owner set. Asks
+     * for everybody's balance: off the server's threads.
+     */
     public Optional<Money> poolNow() {
-        long now = clock.getAsLong();
-        if (now - poolAt < POOL_FRESH_MILLIS && pool.isPresent()) {
+        if (!stale()) {
             return pool;
         }
+        long now = clock.getAsLong();
         Optional<Economy> economy = Economies.current();
         if (economy.isEmpty()) {
             return Optional.empty();
@@ -311,7 +333,7 @@ public final class GoalService implements IJobsService, SaleStop {
 
     /** What this player would be paid if the goal ended now. */
     public Optional<Money> estimate(Goal goal, UUID player) {
-        return poolNow().map(reward -> rewards.payouts(goal.given(), goal.amount(), reward).getOrDefault(player, Money.ZERO));
+        return reward().map(reward -> rewards.payouts(goal.given(), goal.amount(), reward).getOrDefault(player, Money.ZERO));
     }
 
     // ---------------------------------------------------------------------------- working on goals
@@ -364,8 +386,7 @@ public final class GoalService implements IJobsService, SaleStop {
         messages.send(player, "jobs.delivered", "count", String.valueOf(now.get().counted()), "goal", goal.title(),
                 "progress", String.valueOf(now.get().goal().progress()), "amount", String.valueOf(goal.amount()));
         if (now.get().goal().reached()) {
-            finish(now.get().goal());
-            fill();
+            finishElsewhere(now.get().goal());
         }
     }
 
@@ -424,10 +445,16 @@ public final class GoalService implements IJobsService, SaleStop {
             player.sendActionBar(messages.get("jobs.caught", "goal", goal.title(),
                     "progress", String.valueOf(now.get().progress()), "amount", String.valueOf(goal.amount())));
             if (now.get().reached()) {
-                finish(now.get());
-                fill();
+                finishElsewhere(now.get());
             }
         }
+    }
+
+    private void finishElsewhere(Goal goal) {
+        work.once(goal.number(), () -> {
+            finish(goal);
+            fill();
+        });
     }
 
     // ---------------------------------------------------------------------------- the shop

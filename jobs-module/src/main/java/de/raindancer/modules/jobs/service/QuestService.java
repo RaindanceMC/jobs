@@ -37,6 +37,10 @@ import java.util.function.LongSupplier;
 /**
  * Personal quests: hands each player their day's quests at the tier their balance puts them on, counts what
  * they do towards them, and pays each one the moment it is done — once, even across a restart.
+ *
+ * <p>Handing out, swapping, paying and the minute's work are synchronized over their database work and run off the
+ * server's threads. {@link #progress}, {@link #travelled}, {@link #shown} and {@link #rerollsLeft} are for the
+ * server's threads: they look at what is held in memory and must never take this monitor.
  */
 public final class QuestService {
 
@@ -55,10 +59,7 @@ public final class QuestService {
     private final Map<UUID, Double> walked = new ConcurrentHashMap<>();
     private final Notices notices;
     private volatile QuestSettings settings;
-    /** Where a finished quest is written and paid: database work, so off the server's threads when running. */
-    private volatile java.util.concurrent.Executor finishing = Runnable::run;
-    /** Quests handed to {@link #finishing} and not finished yet, as player|index: each is handed over once. */
-    private final Set<String> pending = ConcurrentHashMap.newKeySet();
+    private final DatabaseWork work = new DatabaseWork();
 
     public QuestService(Server server, QuestCatalogue catalogue, QuestBook book, Messages messages, LogChannel log,
                         LongSupplier clock, ZoneId zone, Random random, QuestSettings settings) {
@@ -130,7 +131,20 @@ public final class QuestService {
 
     // ---------------------------------------------------------------------------- the day
 
-    /** This player's quests for today, handed out now if they have none yet. Empty while quests are off. */
+    /** This player's quests for today as far as they are at hand; none before {@link #today} has handed them out. */
+    public QuestDay shown(UUID player) {
+        String today = todayDate().toString();
+        if (!book.holds(player)) {
+            work.once("read " + player, () -> book.refresh(player));
+        }
+        return book.held(player).filter(day -> day.day().equals(today))
+                .orElseGet(() -> new QuestDay(today, 0, List.of(), List.of()));
+    }
+
+    /**
+     * This player's quests for today, handed out now if they have none yet. Empty while quests are off. Off the
+     * server's threads.
+     */
     public synchronized QuestDay today(UUID player) {
         String today = todayDate().toString();
         Optional<QuestDay> held = book.of(player);
@@ -197,7 +211,7 @@ public final class QuestService {
 
     /** Free swaps left today. */
     public int rerollsLeft(UUID player) {
-        return Math.max(0, settings.freeRerolls() - today(player).rerolls());
+        return Math.max(0, settings.freeRerolls() - shown(player).rerolls());
     }
 
     /**
@@ -260,77 +274,44 @@ public final class QuestService {
             return;
         }
         UUID id = player.getUniqueId();
-        String today = todayDate().toString();
-        if (book.of(id).filter(held -> held.day().equals(today)).isEmpty()) {
+        if (!counted(player, task, thing, count)) {
             // A new day (or the first): handing out its quests writes them, so not here.
-            try {
-                finishing.execute(() -> {
-                    today(id);
-                    count(player, task, thing, count);
-                });
-            } catch (RuntimeException refused) {
-                // Shutting down: this one is not counted.
-            }
-            return;
+            work.run(() -> {
+                today(id);
+                counted(player, task, thing, count);
+            });
         }
-        count(player, task, thing, count);
     }
 
-    private synchronized void count(Player player, QuestTask task, String thing, int count) {
+    /** @return false when today's quests are not at hand */
+    private boolean counted(Player player, QuestTask task, String thing, int count) {
         UUID id = player.getUniqueId();
-        QuestDay day = today(id);
-        for (int i = 0; i < day.quests().size(); i++) {
-            Quest quest = day.quests().get(i);
-            if (!quest.open()) {
-                continue;
-            }
-            if (quest.done()) {
-                // Done but not paid: being finished, or left so by a restart in between — handed over (again).
-                handOver(player, i);
-                day = today(id);
-                continue;
-            }
-            Optional<QuestTemplate> template = template(quest);
-            if (template.isEmpty() || template.get().task() != task
-                    || task != QuestTask.TRAVEL && !template.get().things().covers(thing)) {
-                continue;
-            }
-            Quest moved = quest.plus(count);
-            day = day.with(i, moved);
-            if (moved.done()) {
-                book.put(id, day);
-                handOver(player, i);
-                day = today(id);
-            } else {
-                book.put(id, day);
-                player.sendActionBar(messages.get("jobs.quest.progress", "quest", template.get().title(),
-                        "progress", String.valueOf(moved.progress()), "amount", String.valueOf(moved.amount())));
+        Optional<QuestBook.Counting> counting = book.count(id, todayDate().toString(), quest -> template(quest)
+                .filter(template -> template.task() == task
+                        && (task == QuestTask.TRAVEL || template.things().covers(thing))).isPresent(), count);
+        if (counting.isEmpty()) {
+            return false;
+        }
+        List<Quest> before = counting.get().before().quests();
+        List<Quest> after = counting.get().after().quests();
+        for (int i = 0; i < after.size(); i++) {
+            int index = i;
+            Quest quest = after.get(i);
+            if (quest.open() && quest.done()) {
+                // Just now, or left so by a restart or a refused write in between: handed over (again).
+                work.once(id + "|" + i, () -> finishNow(player, index));
+            } else if (quest.progress() > before.get(i).progress()) {
+                player.sendActionBar(messages.get("jobs.quest.progress",
+                        "quest", template(quest).map(QuestTemplate::title).orElse(quest.template()),
+                        "progress", String.valueOf(quest.progress()), "amount", String.valueOf(quest.amount())));
             }
         }
+        return true;
     }
 
     /** Runs the finishing of quests (writing and paying them) here — the module hands it off the server's threads. */
     public void finishOn(java.util.concurrent.Executor executor) {
-        this.finishing = executor == null ? Runnable::run : executor;
-    }
-
-    private void handOver(Player player, int index) {
-        String key = player.getUniqueId() + "|" + index;
-        if (!pending.add(key)) {
-            return;
-        }
-        try {
-            finishing.execute(() -> {
-                try {
-                    finishNow(player, index);
-                } finally {
-                    pending.remove(key);
-                }
-            });
-        } catch (RuntimeException refused) {
-            // Shutting down: the quest stays done and open, and is handed over again on the next progress.
-            pending.remove(key);
-        }
+        work.on(executor);
     }
 
     /** Finishes the quest at {@code index} if it is still done and open — as the day is now, not when handed over. */

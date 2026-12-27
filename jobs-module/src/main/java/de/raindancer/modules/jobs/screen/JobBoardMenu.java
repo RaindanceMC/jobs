@@ -65,7 +65,7 @@ public final class JobBoardMenu extends PaginatedMenu<Goal> implements IJobsScre
                 "<gray>30% of its reward. A goal missed",
                 "<gray>pays for the part that was reached.",
                 ""));
-        services.goals().poolNow().ifPresentOrElse(
+        services.goals().reward().ifPresentOrElse(
                 reward -> lore.add("<gray>A goal pays <white>" + money(reward) + " <dark_gray>(the median balance"
                         + (services.settings().get().payScalePercent() == 100 ? ""
                         : ", at " + services.settings().get().payScalePercent() + "%") + ")"),
@@ -86,7 +86,7 @@ public final class JobBoardMenu extends PaginatedMenu<Goal> implements IJobsScre
         lore.add(bar(goal.progress(), goal.amount()) + " <white>" + goal.progress() + "<gray>/" + goal.amount());
         Duration left = Duration.ofMillis(Math.max(0, goal.endsAt() - System.currentTimeMillis()));
         lore.add("<gray>Ends in <white>" + Times.describe(left));
-        services.goals().poolNow().ifPresent(reward -> lore.add("<gray>Reward: <white>" + money(reward)
+        services.goals().reward().ifPresent(reward -> lore.add("<gray>Reward: <white>" + money(reward)
                 + " <dark_gray>shared by what each gave"));
         int mine = goal.givenBy(viewer.getUniqueId());
         if (mine > 0) {

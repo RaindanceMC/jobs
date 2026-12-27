@@ -65,7 +65,7 @@ public final class QuestMenu extends PaginatedMenu<Quest> implements IJobsScreen
 
     @Override
     protected List<Quest> entries() {
-        return services.quests().today(viewer.getUniqueId()).quests();
+        return services.quests().shown(viewer.getUniqueId()).quests();
     }
 
     @Override
@@ -78,7 +78,7 @@ public final class QuestMenu extends PaginatedMenu<Quest> implements IJobsScreen
     @Override
     protected void render() {
         super.render();
-        QuestDay day = services.quests().today(viewer.getUniqueId());
+        QuestDay day = services.quests().shown(viewer.getUniqueId());
         ZonedDateTime now = ZonedDateTime.now(ZoneId.systemDefault());
         Duration untilNew = Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(now.getZone()));
         List<String> lore = new ArrayList<>(List.of(

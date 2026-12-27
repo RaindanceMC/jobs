@@ -10,7 +10,6 @@ import de.raindancer.modules.jobs.model.QuestDay;
 import de.raindancer.modules.jobs.model.QuestTemplate;
 import de.raindancer.modules.jobs.model.Work;
 import de.raindancer.modules.jobs.rules.ScreenLineRule;
-import de.raindancer.modules.jobs.store.QuestBook;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Material;
@@ -29,16 +28,14 @@ public final class JobScreens {
     private static final int GOALS_SHOWN = 6;
 
     private final QuestService quests;
-    private final QuestBook questBook;
     private final OrderService orders;
     private final GoalService goals;
     private final LongSupplier clock;
     private final ScreenLineRule rule = new ScreenLineRule();
 
-    public JobScreens(QuestService quests, QuestBook questBook, OrderService orders, GoalService goals,
+    public JobScreens(QuestService quests, OrderService orders, GoalService goals,
                       LongSupplier clock) {
         this.quests = quests;
-        this.questBook = questBook;
         this.orders = orders;
         this.goals = goals;
         this.clock = clock;
@@ -54,14 +51,13 @@ public final class JobScreens {
     }
 
     private Component quests(ScreenKind.Viewer viewer) {
-        String today = quests.todayDate().toString();
         // Only read: handing out today's quests is for the quest menu, not for walking past a screen.
-        Optional<QuestDay> day = questBook.of(viewer.id()).filter(held -> held.day().equals(today));
+        QuestDay day = quests.shown(viewer.id());
         StringBuilder text = new StringBuilder("<gold><bold>Your quests today</bold></gold>");
-        if (day.isEmpty() || day.get().quests().isEmpty()) {
+        if (day.quests().isEmpty()) {
             return MINI.deserialize(text + "\n<gray>None yet. <white>/quests");
         }
-        for (Quest quest : day.get().quests()) {
+        for (Quest quest : day.quests()) {
             String title = quests.template(quest).map(QuestTemplate::title).orElse(quest.template());
             text.append("\n<gray>").append(MINI.escapeTags(title)).append(" ")
                     .append(rule.progress(quest.progress(), quest.amount()));

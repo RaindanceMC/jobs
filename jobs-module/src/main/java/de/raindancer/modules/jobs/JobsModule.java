@@ -145,7 +145,7 @@ public final class JobsModule implements FlexModule {
         try {
             var screens = context.core().screens();
             if (screens != null) {
-                new de.raindancer.modules.jobs.service.JobScreens(quests, questBook, orders, goals,
+                new de.raindancer.modules.jobs.service.JobScreens(quests, orders, goals,
                         System::currentTimeMillis).register(screens, context.plugin());
                 context.closeWith(() -> de.raindancer.modules.jobs.service.JobScreens.KINDS.forEach(screens::unregister));
             }
@@ -187,6 +187,7 @@ public final class JobsModule implements FlexModule {
         context.closeWith(() -> SaleStops.retract(goals));
         context.listener(new FishListener(services));
         // A quest finished on a block break is written and paid off the server's thread: database work.
+        goals.finishOn(task -> Scheduling.async(context.plugin(), task));
         quests.finishOn(task -> Scheduling.async(context.plugin(), task));
         orders.threads(task -> Scheduling.async(context.plugin(), task),
                 (player, task) -> Scheduling.entity(context.plugin(), player, task));

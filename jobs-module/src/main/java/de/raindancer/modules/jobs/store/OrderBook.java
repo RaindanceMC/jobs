@@ -118,29 +118,32 @@ public final class OrderBook {
 
     // ---------------------------------------------------------------------------- reading
 
+    /** A player's ledger, read from the database when this server does not hold it. Off the server's threads. */
     public Optional<Ledger> of(UUID player) {
-        synchronized (this) {
-            Entry held = cache.get(player);
-            if (held != null) {
-                held.touched = System.nanoTime();
-                return Optional.ofNullable(held.ledger);
-            }
+        if (!holds(player)) {
+            refresh(player);
         }
-        refresh(player);
-        synchronized (this) {
-            Entry held = cache.get(player);
-            return held == null ? Optional.empty() : Optional.ofNullable(held.ledger);
+        return held(player);
+    }
+
+    /** Whether this server has this player's ledger at hand, be it that they have none. */
+    public synchronized boolean holds(UUID player) {
+        return cache.containsKey(player);
+    }
+
+    /** The ledger this server has at hand: never asks the database. */
+    public synchronized Optional<Ledger> held(UUID player) {
+        Entry held = cache.get(player);
+        if (held == null) {
+            return Optional.empty();
         }
+        held.touched = System.nanoTime();
+        return Optional.ofNullable(held.ledger);
     }
 
     /** Whether this player's ledger can be told from "they have none" — see {@link QuestBook#known}. */
     public boolean known(UUID player) {
-        synchronized (this) {
-            if (cache.containsKey(player)) {
-                return true;
-            }
-        }
-        return refresh(player);
+        return holds(player) || refresh(player);
     }
 
     /** Reads a player's ledger again, keeping what was counted here and not written yet. */
@@ -256,24 +259,41 @@ public final class OrderBook {
 
     // ---------------------------------------------------------------------------- writing
 
+    /**
+     * Counts {@code more} towards {@code order} if it is still the one running, for the next flush to write. Memory
+     * only, so for the server's threads.
+     */
+    public synchronized void count(UUID player, Order order, int more) {
+        Entry held = cache.get(player);
+        if (held == null || held.ledger == null || !sameOrder(held.ledger, held.ledger.with(order))
+                || order.state() != Order.State.OPEN) {
+            return;
+        }
+        counted(held, held.ledger.with(held.ledger.order().plus(more)));
+    }
+
     /** Puts a player's ledger: counted progress with the next flush as an addition, any other change at once. */
     public void put(UUID player, Ledger ledger) {
         synchronized (this) {
             Entry held = cache.get(player);
             if (held != null && held.ledger != null && sameShape(held.ledger, ledger) && onlyCounts(held.ledger, ledger)) {
-                int more = ledger.order().progress() - held.ledger.order().progress();
-                if (more > 0) {
-                    held.pending = held.pending != null && held.pending.work().equals(ledger.order().work())
-                            && held.pending.startedAt() == ledger.order().startedAt()
-                            ? new Counted(held.pending.work(), held.pending.startedAt(), held.pending.delta() + more)
-                            : new Counted(ledger.order().work(), ledger.order().startedAt(), more);
-                }
-                held.ledger = ledger;
-                held.touched = System.nanoTime();
+                counted(held, ledger);
                 return;
             }
         }
         putNow(player, ledger);
+    }
+
+    private static void counted(Entry held, Ledger ledger) {
+        int more = ledger.order().progress() - held.ledger.order().progress();
+        if (more > 0) {
+            held.pending = held.pending != null && held.pending.work().equals(ledger.order().work())
+                    && held.pending.startedAt() == ledger.order().startedAt()
+                    ? new Counted(held.pending.work(), held.pending.startedAt(), held.pending.delta() + more)
+                    : new Counted(ledger.order().work(), ledger.order().startedAt(), more);
+        }
+        held.ledger = ledger;
+        held.touched = System.nanoTime();
     }
 
     /** @return false, and nothing changed, when it could not be written */

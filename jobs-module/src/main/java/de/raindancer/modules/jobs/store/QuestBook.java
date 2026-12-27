@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Everybody's quests for the day, on the network: a player's quests follow them from server to server.
@@ -110,20 +111,30 @@ public final class QuestBook {
 
     // ---------------------------------------------------------------------------- reading
 
-    /** A player's day as they have it now; empty when they have none, or when it could not be read. */
+    /**
+     * A player's day as they have it now; empty when they have none, or when it could not be read. Off the server's
+     * threads: it is read from the database when this server does not hold it.
+     */
     public Optional<QuestDay> of(UUID player) {
-        synchronized (this) {
-            Entry held = cache.get(player);
-            if (held != null) {
-                held.touched = System.nanoTime();
-                return Optional.ofNullable(held.day);
-            }
+        if (!holds(player)) {
+            refresh(player);
         }
-        refresh(player);
-        synchronized (this) {
-            Entry held = cache.get(player);
-            return held == null ? Optional.empty() : Optional.ofNullable(held.day);
+        return held(player);
+    }
+
+    /** Whether this server has this player's day at hand, be it that they have none. */
+    public synchronized boolean holds(UUID player) {
+        return cache.containsKey(player);
+    }
+
+    /** The day this server has at hand: never asks the database. */
+    public synchronized Optional<QuestDay> held(UUID player) {
+        Entry held = cache.get(player);
+        if (held == null) {
+            return Optional.empty();
         }
+        held.touched = System.nanoTime();
+        return Optional.ofNullable(held.day);
     }
 
     /**
@@ -131,12 +142,7 @@ public final class QuestBook {
      * never read must not be handed out afresh, or it would be written over the one that is there.
      */
     public boolean known(UUID player) {
-        synchronized (this) {
-            if (cache.containsKey(player)) {
-                return true;
-            }
-        }
-        return refresh(player);
+        return holds(player) || refresh(player);
     }
 
     /**
@@ -262,6 +268,33 @@ public final class QuestBook {
 
     // ---------------------------------------------------------------------------- writing
 
+    /** A day before and after something was counted: the same quests in the same places. */
+    public record Counting(QuestDay before, QuestDay after) {
+    }
+
+    /**
+     * Counts {@code more} towards every open quest of {@code day} that {@code which} says it is for, for the next
+     * flush to write. Memory only, so for the server's threads.
+     *
+     * @return empty when this server does not hold that day
+     */
+    public synchronized Optional<Counting> count(UUID player, String day, Predicate<Quest> which, int more) {
+        Entry held = cache.get(player);
+        if (held == null || held.day == null || !held.day.day().equals(day)) {
+            return Optional.empty();
+        }
+        QuestDay before = held.day;
+        QuestDay after = before;
+        for (int index = 0; index < before.quests().size(); index++) {
+            Quest quest = before.quests().get(index);
+            if (quest.open() && !quest.done() && which.test(quest)) {
+                after = after.with(index, quest.plus(more));
+            }
+        }
+        counted(held, after);
+        return Optional.of(new Counting(before, after));
+    }
+
     /**
      * Puts a player's day. What only counts more of the same quests is written with the next flush, as
      * additions; any other change is written now.
@@ -270,21 +303,25 @@ public final class QuestBook {
         synchronized (this) {
             Entry held = cache.get(player);
             if (held != null && held.day != null && sameShape(held.day, day) && onlyCounts(held.day, day)) {
-                for (int index = 0; index < day.quests().size(); index++) {
-                    int more = day.quests().get(index).progress() - held.day.quests().get(index).progress();
-                    if (more > 0) {
-                        Slot counted = held.pending.get(index);
-                        String template = day.quests().get(index).template();
-                        held.pending.put(index, counted == null || !counted.template().equals(template)
-                                ? new Slot(template, more) : new Slot(template, counted.delta() + more));
-                    }
-                }
-                held.day = day;
-                held.touched = System.nanoTime();
+                counted(held, day);
                 return;
             }
         }
         putNow(player, day);
+    }
+
+    private static void counted(Entry held, QuestDay day) {
+        for (int index = 0; index < day.quests().size(); index++) {
+            int more = day.quests().get(index).progress() - held.day.quests().get(index).progress();
+            if (more > 0) {
+                Slot counted = held.pending.get(index);
+                String template = day.quests().get(index).template();
+                held.pending.put(index, counted == null || !counted.template().equals(template)
+                        ? new Slot(template, more) : new Slot(template, counted.delta() + more));
+            }
+        }
+        held.day = day;
+        held.touched = System.nanoTime();
     }
 
     /** Puts a player's day and writes it now. @return false, and nothing changed, when it could not be written */
