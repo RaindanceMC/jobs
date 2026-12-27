@@ -52,8 +52,9 @@ public final class JobsCommand implements IJobsCommand {
             }
             case "end" -> {
                 long number = args.length > 1 ? parse(args[1]) : -1;
-                live.messages().send(sender, number > 0 && live.goals().end(number) ? "jobs.ended" : "jobs.no-such",
-                        "number", args.length > 1 ? args[1] : "?");
+                StaffWork.run(live, sender, () -> number > 0 && live.goals().end(number),
+                        ended -> live.messages().send(sender, ended ? "jobs.ended" : "jobs.no-such",
+                                "number", args.length > 1 ? args[1] : "?"));
             }
             case "new" -> {
                 Optional<GoalTemplate> template = args.length > 1
@@ -64,14 +65,16 @@ public final class JobsCommand implements IJobsCommand {
                     live.messages().send(sender, "jobs.no-kind", "kind", args.length > 1 ? args[1] : "?");
                     return;
                 }
-                live.goals().start(template.get()).ifPresentOrElse(
+                StaffWork.run(live, sender, () -> live.goals().start(template.get()), started -> started.ifPresentOrElse(
                         goal -> live.messages().send(sender, "jobs.put-up", "goal", goal.title(),
                                 "amount", String.valueOf(goal.amount())),
-                        () -> live.messages().send(sender, "jobs.not-saved"));
+                        () -> live.messages().send(sender, "jobs.not-saved")));
             }
             case "reload" -> {
-                live.messages().send(sender, "jobs.reloaded", "count", String.valueOf(live.goals().reload()));
-                live.goals().problems().forEach(sender::sendMessage);
+                StaffWork.run(live, sender, live.goals()::reload, count -> {
+                    live.messages().send(sender, "jobs.reloaded", "count", String.valueOf(count));
+                    live.goals().problems().forEach(sender::sendMessage);
+                });
             }
             default -> live.messages().send(sender, "jobs.usage-staff");
         }

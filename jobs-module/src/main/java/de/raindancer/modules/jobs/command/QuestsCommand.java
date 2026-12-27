@@ -17,11 +17,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** {@code /quests} opens today's quests; {@code ask [amount]} and {@code cancel} for orders. Staff: {@code give <player> <quest>}, {@code reset <player>}, {@code reload}. */
@@ -91,7 +86,7 @@ public final class QuestsCommand implements IJobsCommand {
                 }
                 String shown = PlayerTargets.shownName(found.get());
                 UUID target = found.get().getUniqueId();
-                database(live, sender, () -> live.quests().reset(target),
+                StaffWork.run(live, sender, () -> live.quests().reset(target),
                         done -> live.messages().send(sender, done ? "jobs.quest.reset" : "jobs.quest.not-saved",
                                 "player", shown));
             }
@@ -107,7 +102,7 @@ public final class QuestsCommand implements IJobsCommand {
                 }
                 String name = PlayerTargets.shownName(found.get());
                 UUID target = found.get().getUniqueId();
-                database(live, sender, () -> live.quests().give(target, args[2]),
+                StaffWork.run(live, sender, () -> live.quests().give(target, args[2]),
                         given -> given.ifPresentOrElse(
                                 quest -> live.messages().send(sender, "jobs.quest.given", "player", name, "quest",
                                         live.quests().template(quest).map(each -> each.title()).orElse(args[2]),
@@ -115,10 +110,14 @@ public final class QuestsCommand implements IJobsCommand {
                                 () -> live.messages().send(sender, "jobs.quest.not-given", "player", name, "quest", args[2])));
             }
             case "reload" -> {
-                live.messages().send(sender, "jobs.quest.reloaded", "count", String.valueOf(live.quests().reload()));
-                live.messages().send(sender, "jobs.order.reloaded", "count", String.valueOf(live.orders().reload()));
-                de.raindancer.modules.jobs.JobsModule.rewatch(live.quests(), live.plugin());
-                live.quests().problems().forEach(sender::sendMessage);
+                record Reloaded(int quests, int works) {
+                }
+                StaffWork.run(live, sender, () -> new Reloaded(live.quests().reload(), live.orders().reload()), done -> {
+                    live.messages().send(sender, "jobs.quest.reloaded", "count", String.valueOf(done.quests()));
+                    live.messages().send(sender, "jobs.order.reloaded", "count", String.valueOf(done.works()));
+                    de.raindancer.modules.jobs.JobsModule.rewatch(live.quests(), live.plugin());
+                    live.quests().problems().forEach(sender::sendMessage);
+                });
             }
             default -> live.messages().send(sender, "jobs.quest.usage-staff");
         }
@@ -146,36 +145,6 @@ public final class QuestsCommand implements IJobsCommand {
             services.get().quests().templates().forEach(each -> options.add(each.id()));
         }
         return options.stream().filter(option -> option.toLowerCase(Locale.ROOT).startsWith(typed)).toList();
-    }
-
-    /**
-     * Database work for a staff command, off the server's threads, and what it says once done: on the player's own
-     * thread. The console and RCON only collect what is said while the command runs, so for them the command waits
-     * for the work (a moment; it is a staff command) rather than answering into nothing.
-     */
-    private static <T> void database(JobsServices live, CommandSender sender, Supplier<T> work, Consumer<T> say) {
-        if (sender instanceof Player player) {
-            Scheduling.async(live.plugin(), () -> {
-                T done = work.get();
-                Scheduling.entity(live.plugin(), player, () -> say.accept(done));
-            });
-            return;
-        }
-        CompletableFuture<T> done = new CompletableFuture<>();
-        Scheduling.async(live.plugin(), () -> {
-            try {
-                done.complete(work.get());
-            } catch (RuntimeException failed) {
-                done.completeExceptionally(failed);
-            }
-        });
-        try {
-            say.accept(done.get(15, TimeUnit.SECONDS));
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException | TimeoutException failed) {
-            live.messages().send(sender, "jobs.quest.not-saved", "player", "?");
-        }
     }
 
     @Override
